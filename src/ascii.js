@@ -11,6 +11,9 @@ export const SETTINGS = {
   maxWidth: 1280, // the picture is drawn at its on-screen size, so characters stay readable
   maxHeight: 1400,
   fontSize: 11, // cell height; rows touch, no extra line spacing
+  minFontSize: 8, // narrow pictures use smaller characters, down to this...
+  targetCols: 150, // ...to get about this many columns
+  saturation: 1.25, // character colours are made a little more vivid than the source
   backdropBlur: 8, // px of blur on the image drawn under the characters
   contrast: 20, // -100..100, applied to each character's colour
   charLift: 0.15, // mix each character's colour this far toward white
@@ -21,10 +24,12 @@ export const SETTINGS = {
   // Edges: Sobel strength (on 0..1 brightness) that counts as an outline, and how many
   // strong samples (of 16) a cell needs. Photos only outline hard edges, since soft
   // gradients would otherwise turn into rows of dashes.
-  photo: { shadowCut: 0.42, floor: 0, backdropDim: 0.75, edgeThreshold: 1.1, edgeMinPixels: 5 },
+  // `tone` blends three brightness measures: linear, equalised, local contrast.
+  // Only truly black areas are hidden, so dark, moody photos keep their detail.
+  photo: { shadowCut: 0.03, floor: 0, tone: [0.3, 0.4, 0.3], backdropDim: 0.75, edgeThreshold: 0.8, edgeMinPixels: 5 },
   // Plain background removed: every part of the subject gets a character, even
   // the darkest, because there are no shadows around it to hide.
-  cutout: { shadowCut: 0, floor: 0.22, backdropDim: 0.55, edgeThreshold: 0.45, edgeMinPixels: 3 },
+  cutout: { shadowCut: 0, floor: 0.22, tone: [1, 0, 0], backdropDim: 0.55, edgeThreshold: 0.45, edgeMinPixels: 3 },
 };
 
 const FONT_FAMILY = '"Courier New", Courier, ui-monospace, Consolas, monospace';
@@ -55,14 +60,18 @@ function layout(img, s) {
   const width = Math.max(1, Math.round(iw * scale));
   const height = Math.max(1, Math.round(ih * scale));
 
+  // Smaller characters on narrow pictures, so there are always enough columns for detail.
   const ctx = document.createElement('canvas').getContext('2d');
-  ctx.font = font(s.fontSize);
-  const cellW = ctx.measureText('M').width;
-  const cellH = s.fontSize;
+  ctx.font = font(100);
+  const widthPerPx = ctx.measureText('M').width / 100;
+  const fontSize = Math.max(s.minFontSize, Math.min(s.fontSize, Math.floor(width / s.targetCols / widthPerPx)));
+  const cellW = widthPerPx * fontSize;
+  const cellH = fontSize;
 
   return {
     width,
     height,
+    fontSize,
     cellW,
     cellH,
     cols: Math.max(1, Math.floor(width / cellW)),
@@ -94,6 +103,36 @@ function floodFromBorder(d, w, h, border, bg, startOk, accept) {
       seen[q] = 1;
       if (d[q * 4 + 3] < 26 || accept(p, q)) queue[tail++] = q;
     }
+  }
+}
+
+// Background showing through gaps inside the subject (between an arm and the body,
+// between legs) can't be reached from the border. Remove any patch that matches the
+// background colour and is big enough not to be a small detail like a highlight.
+function removePockets(d, w, h, bg, isBgColor) {
+  const n = w * h;
+  const minSize = Math.max(24, Math.round(n * 0.001));
+  const seen = new Uint8Array(n);
+  const stack = new Int32Array(n);
+  const patch = [];
+  for (let start = 0; start < n; start++) {
+    if (seen[start] || bg[start] || !isBgColor(start)) continue;
+    let top = 0;
+    patch.length = 0;
+    stack[top++] = start;
+    seen[start] = 1;
+    while (top) {
+      const p = stack[--top];
+      patch.push(p);
+      const x = p % w;
+      const next = [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, p - w, p + w];
+      for (const q of next) {
+        if (q < 0 || q >= n || seen[q] || bg[q] || !isBgColor(q)) continue;
+        seen[q] = 1;
+        stack[top++] = q;
+      }
+    }
+    if (patch.length >= minSize) for (const p of patch) bg[p] = 1;
   }
 }
 
@@ -156,6 +195,7 @@ function findBackground(d, w, h) {
       // Flat background: everything close to its one colour.
       plain = true;
       floodFromBorder(d, w, h, border, bg, near2, (p, q) => near2(q));
+      removePockets(d, w, h, bg, near2);
     } else {
       // Smooth gradient background. Split the border into runs where neighbouring pixels
       // change only a little. The longest run is the background; other runs join it only
@@ -349,13 +389,62 @@ export function imageToAscii(img, settings = {}) {
   }
   const span = hi - lo || 1;
 
+  // Clipped histogram equalisation: spreads the tones the image actually uses across
+  // the ramp. Clipping each bin stops one big flat area (a dark sky) from taking over.
+  const eqTable = new Float32Array(256);
+  if (counted) {
+    const clip = Math.max(1, (3 * counted) / 256);
+    let excess = 0;
+    const clipped = new Float32Array(256);
+    for (let v = 0; v < 256; v++) {
+      clipped[v] = Math.min(hist[v], clip);
+      excess += hist[v] - clipped[v];
+    }
+    let sum = 0;
+    for (let v = 0; v < 256; v++) {
+      const binCount = clipped[v] + excess / 256;
+      eqTable[v] = (sum + binCount / 2) / counted;
+      sum += binCount;
+    }
+  }
+
+  // Local contrast: how bright each cell is compared with its neighbourhood.
+  // This brings out texture (grass, fabric) inside areas that are dark overall.
+  const R = Math.max(3, Math.round(Math.min(cols, rows) / 16));
+  const W1 = cols + 1;
+  const sumL = new Float64Array(W1 * (rows + 1));
+  const sumL2 = new Float64Array(W1 * (rows + 1));
+  const sumN = new Float64Array(W1 * (rows + 1));
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      const k = y * cols + x;
+      const use = fg[k] >= 0.5 ? 1 : 0;
+      const at = (y + 1) * W1 + (x + 1);
+      sumL[at] = lum[k] * use + sumL[at - 1] + sumL[at - W1] - sumL[at - W1 - 1];
+      sumL2[at] = lum[k] * lum[k] * use + sumL2[at - 1] + sumL2[at - W1] - sumL2[at - W1 - 1];
+      sumN[at] = use + sumN[at - 1] + sumN[at - W1] - sumN[at - W1 - 1];
+    }
+  }
+  const localContrast = (x, y, l) => {
+    const x0 = Math.max(0, x - R), x1 = Math.min(cols, x + R + 1);
+    const y0 = Math.max(0, y - R), y1 = Math.min(rows, y + R + 1);
+    const box = (t) => t[y1 * W1 + x1] - t[y0 * W1 + x1] - t[y1 * W1 + x0] + t[y0 * W1 + x0];
+    const cnt = box(sumN) || 1;
+    const mean = box(sumL) / cnt;
+    const sd = Math.sqrt(Math.max(0, box(sumL2) / cnt - mean * mean));
+    return Math.max(0, Math.min(1, 0.5 + (0.25 * (l - mean)) / (sd + 8)));
+  };
+
   // Character colour: photo-editor contrast curve, a lift toward white, and a
   // brightness floor so dark areas still show against a black background.
   const c = s.contrast;
   const factor = (259 * (c + 255)) / (255 * (259 - c));
   const colorOf = (k, extraLift = 0) => {
     const lift = s.charLift + extraLift;
+    // Push each channel away from the grey of the same brightness: more vivid colour.
+    const grey = 0.299 * r[k] + 0.587 * g[k] + 0.114 * b[k];
     let rgb = [r[k], g[k], b[k]].map((v) => {
+      v = grey + (v - grey) * s.saturation;
       const cv = Math.max(0, Math.min(255, factor * (v - 128) + 128));
       return cv + (255 - cv) * lift;
     });
@@ -376,12 +465,16 @@ export function imageToAscii(img, settings = {}) {
       colors[k] = colorOf(k, 0.25);
       continue;
     }
-    const m = Math.max(0, Math.min(1, (lum[k] - lo) / span));
-    // Background, or too dark: leave it to the backdrop.
-    if (fg[k] < 0.5 || m < mode.shadowCut) {
+    const linear = Math.max(0, Math.min(1, (lum[k] - lo) / span));
+    // Background, or truly dark: leave it to the backdrop.
+    if (fg[k] < 0.5 || linear < mode.shadowCut) {
       chars[k] = ' ';
       continue;
     }
+    const [wl, we, wc] = mode.tone;
+    let m = wl * linear;
+    if (we) m += we * eqTable[Math.min(255, lum[k] | 0)];
+    if (wc) m += wc * localContrast(k % cols, (k / cols) | 0, lum[k]);
     const t = mode.floor + (1 - mode.floor) * m;
     chars[k] = RAMP[Math.min(RAMP.length - 1, Math.floor((1 - t) * RAMP.length))];
     colors[k] = colorOf(k);
@@ -441,7 +534,7 @@ function drawBackdrop(ctx, art) {
 
 // Draw the backdrop and then every character in its own colour.
 export function renderAscii(canvas, art) {
-  const { width, height, cellW, cellH, cols, rows, settings: s } = art;
+  const { width, height, cellW, cellH, cols, rows } = art;
   const dpr = window.devicePixelRatio || 1;
 
   canvas.width = Math.round(width * dpr);
@@ -452,7 +545,7 @@ export function renderAscii(canvas, art) {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   drawBackdrop(ctx, art);
 
-  ctx.font = font(s.fontSize);
+  ctx.font = font(art.fontSize);
   ctx.textBaseline = 'top';
   // Centre the grid if it doesn't divide the picture exactly.
   const ox = (width - cols * cellW) / 2;

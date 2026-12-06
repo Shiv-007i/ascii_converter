@@ -181,4 +181,33 @@ Once the background is black, a dark subject (like a black outfit) would vanish.
 | Shadow cut-off | 42 % | none |
 | Edges | Only hard edges | Every clear outline |
 
+### 5.5 Background showing through gaps
+
+The outer flood fill only reaches background connected to the image border. Background visible **through gaps inside the subject**, between the legs or between an arm and the body, stayed white and was drawn as solid `@` blocks.
+
+After the outer fill, we look for any remaining patch that matches the background colour within the same tight tolerance and is at least 0.1 % of the image. Each such patch is removed too. Small specks, like a highlight in an eye, stay. Near-white parts of the subject, like the white hair, stay as well, because they're outside the tolerance.
+
+---
+
+## 6. Dark and moody photos
+
+ASCII Magic hides every cell below 42 % brightness. That works for a bright subject on a dark background, but it **destroys low-key photos**. Our test was a dark figure on a dark green hill under a grey sky: only the sky kept any characters, and the hill and the person disappeared.
+
+Photo mode now blends **three brightness measures** to choose each character:
+
+| Measure | Weight | What it captures |
+|---|---|---|
+| Linear stretch (1st to 99th percentile) | 30 % | Overall brightness: light stays light, dark stays dark |
+| **Clipped histogram equalisation** | 40 % | Spreads the tones the image actually uses across the whole ramp. Each brightness bin is capped at 3× the average, with the excess spread evenly, so one big flat area (a black sky) can't take over the ramp. |
+| **Local contrast** | 30 % | How bright each cell is compared with its neighbourhood (about 1/16 of the picture): `0.5 + 0.25 × (brightness − local mean) / (local spread + 8)`. This brings out texture like grass and fabric inside areas that are dark overall. |
+
+Only **truly black** cells (below 3 % linear brightness) are left empty. So a flat black sky stays clean, while a dark hill keeps its detail.
+
+Two more changes:
+
+- **Adaptive character size:** narrow pictures use smaller characters, down to 8 px, to reach about 150 columns. A small photo used to get only about 105 columns.
+- **More vivid colour:** character colours are pushed 25 % further from grey, so green grass stays green instead of turning grey after the lift toward white.
+
+Cut-out mode keeps the plain linear mapping. Flat cartoon colours don't need local contrast, which would only add noise.
+
 Still open, as possible next steps: a backdrop switch (blurred, black, or sharp), a detail slider, post effects (scan lines, bloom, vignette), and PNG export.
