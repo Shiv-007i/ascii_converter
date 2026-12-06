@@ -25,3 +25,6 @@ dist-ssr
 
 # Local Claude app config
 .claude/
+
+# Local test images (not part of the site)
+public/_test/

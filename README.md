@@ -11,9 +11,10 @@ npm run dev
 
 ## How it works
 
-The conversion lives in [`src/ascii.js`](src/ascii.js):
+The conversion lives in [`src/ascii.js`](src/ascii.js). For the in-depth reasoning and a comparison with ascii-magic.com, see [docs/ascii-magic-analysis.md](docs/ascii-magic-analysis.md).
 
-1. The image is split into a grid of character cells (140 columns). Fewer rows are used than columns, because characters are taller than they are wide.
-2. Each cell's colour is averaged over a 4×4 block of samples.
-3. The cell's brightness picks a character from a ramp, ` .,:;i1tfLCG08@`, so bright areas get dense characters. Brightness is stretched first so the full ramp gets used.
-4. Each character is drawn on a `<canvas>` in its cell's original colour. Transparent areas are left blank.
+1. **Grid:** the picture is drawn at its on-screen width, up to 1280 px, and split into 11 px character cells. Rows touch, with no line gaps.
+2. **Brightness:** each cell's colour is averaged from 3×3 samples. Its brightness is then normalised to the image's own range (1st to 99th percentile).
+3. **Shadow cut:** cells below 42 % brightness get no character, which keeps dark areas clean.
+4. **Character:** brighter cells get denser characters from the ramp `@#S08Xx+=-;:. `.
+5. **Backdrop:** a blurred, slightly dimmed copy of the image is drawn first. Each character is then drawn on top in its cell's colour, with extra contrast and lifted slightly toward white so it stands out.

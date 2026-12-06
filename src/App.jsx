@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { imageToAscii, loadImage, renderAscii } from './ascii.js';
 
-const COLUMNS = 140;
-
 export default function App() {
   const [art, setArt] = useState(null);
   const [fileName, setFileName] = useState('');
@@ -10,6 +8,7 @@ export default function App() {
   const [dragging, setDragging] = useState(false);
   const inputRef = useRef(null);
   const canvasRef = useRef(null);
+  const mainRef = useRef(null);
 
   const handleFile = useCallback(async (file) => {
     setError('');
@@ -19,7 +18,9 @@ export default function App() {
     }
     try {
       const img = await loadImage(file);
-      setArt(imageToAscii(img, COLUMNS));
+      // Draw at the width it will be shown, so characters stay at their real size.
+      const maxWidth = Math.min(1280, mainRef.current?.clientWidth || 1280);
+      setArt(imageToAscii(img, { maxWidth }));
       setFileName(file.name);
     } catch (e) {
       setError(e.message);
@@ -62,7 +63,7 @@ export default function App() {
         <p className="tagline">turn any image into ascii art, right in your browser</p>
       </header>
 
-      <main>
+      <main ref={mainRef}>
         {!art ? (
           <button
             type="button"
