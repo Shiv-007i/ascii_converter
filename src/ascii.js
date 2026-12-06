@@ -4,15 +4,27 @@
 // Densest to emptiest. Even, blocky shapes read as texture rather than words.
 export const RAMP = '@#S08Xx+=-;:. ';
 
+// Characters for outlines, by direction: horizontal, falling (\), vertical, rising (/).
+const EDGE_CHARS = ['-', '\\', '|', '/'];
+
 export const SETTINGS = {
   maxWidth: 1280, // the picture is drawn at its on-screen size, so characters stay readable
   maxHeight: 1400,
   fontSize: 11, // cell height; rows touch, no extra line spacing
   backdropBlur: 8, // px of blur on the image drawn under the characters
-  shadowCut: 0.42, // cells darker than this (0..1, after normalising) get no character
   contrast: 20, // -100..100, applied to each character's colour
-  backdropDim: 0.75, // backdrop brightness, so characters stand out against it
   charLift: 0.15, // mix each character's colour this far toward white
+  minCharLum: 80, // dark characters are brightened to at least this (0..255) so they show on black
+
+  // Photos (no plain background): hide shadows and keep a soft blurred backdrop.
+  // `floor` is the lowest ramp position a visible cell can get.
+  // Edges: Sobel strength (on 0..1 brightness) that counts as an outline, and how many
+  // strong samples (of 16) a cell needs. Photos only outline hard edges, since soft
+  // gradients would otherwise turn into rows of dashes.
+  photo: { shadowCut: 0.42, floor: 0, backdropDim: 0.75, edgeThreshold: 1.1, edgeMinPixels: 5 },
+  // Plain background removed: every part of the subject gets a character, even
+  // the darkest, because there are no shadows around it to hide.
+  cutout: { shadowCut: 0, floor: 0.22, backdropDim: 0.55, edgeThreshold: 0.45, edgeMinPixels: 3 },
 };
 
 const FONT_FAMILY = '"Courier New", Courier, ui-monospace, Consolas, monospace';
@@ -58,45 +70,248 @@ function layout(img, s) {
   };
 }
 
+const dist2 = (d, i, c) => {
+  const dr = d[i] - c[0], dg = d[i + 1] - c[1], db = d[i + 2] - c[2];
+  return dr * dr + dg * dg + db * db;
+};
+
+// Grow a region from the border. `accept(p, q)` says whether neighbour q joins from p.
+function floodFromBorder(d, w, h, border, bg, startOk, accept) {
+  const n = w * h;
+  const queue = new Int32Array(n);
+  const seen = new Uint8Array(n);
+  let head = 0, tail = 0;
+  for (const p of border) {
+    if (!seen[p] && startOk(p)) { seen[p] = 1; queue[tail++] = p; }
+  }
+  while (head < tail) {
+    const p = queue[head++];
+    bg[p] = 1;
+    const x = p % w;
+    const next = [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, p - w, p + w];
+    for (const q of next) {
+      if (q < 0 || q >= n || seen[q]) continue;
+      seen[q] = 1;
+      if (d[q * 4 + 3] < 26 || accept(p, q)) queue[tail++] = q;
+    }
+  }
+}
+
+// Find a plain background and mark it.
+// 1. Look at the image border. If it's one flat colour, or a smooth gradient made of
+//    only a narrow range of colours, that's the background.
+// 2. Grow inward from the border through matching pixels. The fill stops at the
+//    subject's outline, so a white subject on a white background is still kept.
+// Transparent pixels always count as background.
+// Returns a mask (1 = background) and whether a plain background was found.
+function findBackground(d, w, h) {
+  const n = w * h;
+  const bg = new Uint8Array(n);
+  let transparent = 0;
+  for (let p = 0; p < n; p++) if (d[p * 4 + 3] < 26) { bg[p] = 1; transparent++; }
+
+  // Border pixels in order around the edge, so neighbours in the list are neighbours in the image.
+  const border = [];
+  for (let x = 0; x < w; x++) border.push(x);
+  for (let y = 1; y < h; y++) border.push(y * w + w - 1);
+  for (let x = w - 2; x >= 0; x--) border.push((h - 1) * w + x);
+  for (let y = h - 2; y > 0; y--) border.push(y * w);
+  const bins = new Map();
+  let opaqueBorder = 0;
+  for (const p of border) {
+    const i = p * 4;
+    if (d[i + 3] < 26) continue;
+    opaqueBorder++;
+    const key = ((d[i] >> 4) << 8) | ((d[i + 1] >> 4) << 4) | (d[i + 2] >> 4);
+    bins.set(key, (bins.get(key) || 0) + 1);
+  }
+
+  let plain = false;
+  if (opaqueBorder > 0) {
+    let bestKey = 0, bestCount = 0;
+    for (const [k, v] of bins) if (v > bestCount) { bestKey = k; bestCount = v; }
+    // Average colour and spread of the border pixels in that bin.
+    const sum = [0, 0, 0], members = [];
+    for (const p of border) {
+      const i = p * 4;
+      if (d[i + 3] < 26) continue;
+      const key = ((d[i] >> 4) << 8) | ((d[i + 1] >> 4) << 4) | (d[i + 2] >> 4);
+      if (key !== bestKey) continue;
+      members.push(i);
+      sum[0] += d[i]; sum[1] += d[i + 1]; sum[2] += d[i + 2];
+    }
+    const color = sum.map((v) => v / members.length);
+    let spread = 0;
+    for (const i of members) spread += Math.sqrt(dist2(d, i, color));
+    spread /= members.length;
+
+    // Tight tolerance on a clean background, looser on a noisy (e.g. JPEG) one.
+    const tol = Math.min(40, Math.max(9, spread * 3 + 6));
+    const tol2 = tol * tol;
+    let near = 0;
+    for (const p of border) if (d[p * 4 + 3] >= 26 && dist2(d, p * 4, color) <= tol2) near++;
+    const near2 = (p) => dist2(d, p * 4, color) <= tol2;
+
+    if (near / opaqueBorder >= 0.6) {
+      // Flat background: everything close to its one colour.
+      plain = true;
+      floodFromBorder(d, w, h, border, bg, near2, (p, q) => near2(q));
+    } else {
+      // Smooth gradient background. Split the border into runs where neighbouring pixels
+      // change only a little. The longest run is the background; other runs join it only
+      // if their colour is close, so a subject touching the edge is left out.
+      const STEP = 10, MARGIN = 12;
+      const step2 = STEP * STEP;
+      const runs = [];
+      let run = null;
+      for (let j = 0; j < border.length; j++) {
+        const i = border[j] * 4;
+        if (d[i + 3] < 26) { run = null; continue; }
+        const prev = j > 0 ? border[j - 1] * 4 : -1;
+        if (!run || prev < 0 || dist2(d, i, [d[prev], d[prev + 1], d[prev + 2]]) > step2) {
+          run = { px: [], sum: [0, 0, 0] };
+          runs.push(run);
+        }
+        run.px.push(border[j]);
+        run.sum[0] += d[i]; run.sum[1] += d[i + 1]; run.sum[2] += d[i + 2];
+      }
+      const mean = (rn) => rn.sum.map((v) => v / rn.px.length);
+      const main = runs.reduce((best, rn) => (!best || rn.px.length > best.px.length ? rn : best), null);
+      const ref = main ? mean(main) : [0, 0, 0];
+      const seeds = [];
+      for (const rn of runs) {
+        const m = mean(rn);
+        const dd = Math.hypot(m[0] - ref[0], m[1] - ref[1], m[2] - ref[2]);
+        if (dd <= 70) seeds.push(...rn.px);
+      }
+      const chan = [[], [], []];
+      for (const p of seeds) {
+        const i = p * 4;
+        chan[0].push(d[i]); chan[1].push(d[i + 1]); chan[2].push(d[i + 2]);
+      }
+      const range = chan.map((vals) => {
+        vals.sort((x, y) => x - y);
+        return [vals[Math.floor(vals.length * 0.02)] - MARGIN, vals[Math.floor(vals.length * 0.98)] + MARGIN];
+      });
+      const narrow = range.every(([lo, hi]) => hi - lo - 2 * MARGIN <= 100);
+      const refLum = 0.299 * ref[0] + 0.587 * ref[1] + 0.114 * ref[2];
+      // Needs to cover most of the border. A near-black background is already what we
+      // draw on, so treating that as a cut-out would only lose the photo's soft glow.
+      if (seeds.length >= opaqueBorder * 0.5 && narrow && refLum >= 35) {
+        const inRange = (q) => {
+          const i = q * 4;
+          return range.every(([lo, hi], ch) => d[i + ch] >= lo && d[i + ch] <= hi);
+        };
+        const smoothStep = (p, q) => {
+          const i = p * 4;
+          return dist2(d, q * 4, [d[i], d[i + 1], d[i + 2]]) <= step2;
+        };
+        const seedSet = new Set(seeds);
+        floodFromBorder(d, w, h, border, bg, (p) => seedSet.has(p) && inRange(p), (p, q) => inRange(q) && smoothStep(p, q));
+        plain = true;
+      }
+    }
+
+    // If almost nothing, or almost everything, was removed, it wasn't really a background.
+    if (plain) {
+      let removed = 0;
+      for (let p = 0; p < n; p++) removed += bg[p];
+      const frac = (removed - transparent) / n;
+      if (frac < 0.05 || removed / n > 0.97) {
+        plain = false;
+        for (let p = 0; p < n; p++) bg[p] = d[p * 4 + 3] < 26 ? 1 : 0;
+      }
+    }
+  }
+
+  // A transparent PNG counts as a cut-out too.
+  if (!plain && transparent > n * 0.05) plain = true;
+  return { bg, plain };
+}
+
+// Sobel edge detection on brightness. Returns strength and direction bin (0..3) per sample.
+function findEdges(lum, w, h) {
+  const mag = new Float32Array(w * h);
+  const dir = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const p = y * w + x;
+      const tl = lum[p - w - 1], t = lum[p - w], tr = lum[p - w + 1];
+      const l = lum[p - 1], r = lum[p + 1];
+      const bl = lum[p + w - 1], b = lum[p + w], br = lum[p + w + 1];
+      const gx = tr + 2 * r + br - tl - 2 * l - bl;
+      const gy = bl + 2 * b + br - tl - 2 * t - tr;
+      mag[p] = Math.sqrt(gx * gx + gy * gy);
+      // The outline runs at right angles to the gradient. Screen y points down.
+      let ang = (Math.atan2(gx, -gy) * 180) / Math.PI;
+      if (ang < 0) ang += 180;
+      dir[p] = ang < 22.5 || ang >= 157.5 ? 0 : ang < 67.5 ? 1 : ang < 112.5 ? 2 : 3;
+    }
+  }
+  return { mag, dir };
+}
+
 // Convert an image into a grid of coloured characters.
 export function imageToAscii(img, settings = {}) {
   const s = { ...SETTINGS, ...settings };
   const L = layout(img, s);
   const { cols, rows } = L;
 
-  // Sample at 3x3 points per cell and average them, which keeps detail
-  // without the noise of reading a single pixel.
-  const S = 3;
+  // Work on a 4x4 block of samples per cell: enough detail to follow outlines.
+  const S = 4;
+  const w = cols * S, h = rows * S;
   const canvas = document.createElement('canvas');
-  canvas.width = cols * S;
-  canvas.height = rows * S;
+  canvas.width = w;
+  canvas.height = h;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   ctx.imageSmoothingQuality = 'high';
   // The grid covers the picture to within one cell, so map the whole image onto it.
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-  const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+  ctx.drawImage(img, 0, 0, w, h);
+  const d = ctx.getImageData(0, 0, w, h).data;
+
+  const { bg, plain } = findBackground(d, w, h);
+  const mode = plain ? s.cutout : s.photo;
+
+  // Brightness per sample. Removed background counts as black, so the
+  // subject's silhouette becomes a strong edge.
+  const sampleLum = new Float32Array(w * h);
+  for (let p = 0; p < w * h; p++) {
+    const i = p * 4;
+    sampleLum[p] = bg[p] ? 0 : (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) / 255;
+  }
+  const edges = findEdges(sampleLum, w, h);
 
   const n = cols * rows;
   const r = new Float32Array(n), g = new Float32Array(n), b = new Float32Array(n);
-  const a = new Float32Array(n), lum = new Float32Array(n);
+  const fg = new Float32Array(n), lum = new Float32Array(n);
+  const edgeDir = new Int8Array(n).fill(-1);
   const hist = new Uint32Array(256);
   let counted = 0, brightest = 0;
 
   for (let cy = 0; cy < rows; cy++) {
     for (let cx = 0; cx < cols; cx++) {
-      let sr = 0, sg = 0, sb = 0, sa = 0;
+      let sr = 0, sg = 0, sb = 0, sa = 0, keep = 0, strong = 0;
+      const dirWeight = [0, 0, 0, 0];
       for (let y = 0; y < S; y++) {
-        let i = ((cy * S + y) * canvas.width + cx * S) * 4;
-        for (let x = 0; x < S; x++, i += 4) {
-          const alpha = data[i + 3];
-          sr += data[i] * alpha;
-          sg += data[i + 1] * alpha;
-          sb += data[i + 2] * alpha;
+        const p0 = (cy * S + y) * w + cx * S;
+        for (let x = 0; x < S; x++) {
+          const p = p0 + x;
+          const m = edges.mag[p];
+          if (m > mode.edgeThreshold) {
+            strong++;
+            dirWeight[edges.dir[p]] += m;
+          }
+          if (bg[p]) continue;
+          const i = p * 4, alpha = d[i + 3];
+          sr += d[i] * alpha;
+          sg += d[i + 1] * alpha;
+          sb += d[i + 2] * alpha;
           sa += alpha;
+          keep++;
         }
       }
       const k = cy * cols + cx;
-      a[k] = sa / (S * S * 255);
+      fg[k] = keep / (S * S);
       if (sa > 0) {
         r[k] = sr / sa;
         g[k] = sg / sa;
@@ -104,7 +319,12 @@ export function imageToAscii(img, settings = {}) {
       }
       // Perceived brightness: the eye is most sensitive to green.
       lum[k] = 0.299 * r[k] + 0.587 * g[k] + 0.114 * b[k];
-      if (a[k] > 0.1) {
+      if (strong >= mode.edgeMinPixels && fg[k] > 0.15) {
+        let best = 0;
+        for (let i = 1; i < 4; i++) if (dirWeight[i] > dirWeight[best]) best = i;
+        edgeDir[k] = best;
+      }
+      if (fg[k] >= 0.5) {
         hist[Math.min(255, lum[k] | 0)]++;
         counted++;
         if (lum[k] > brightest) brightest = lum[k];
@@ -112,7 +332,7 @@ export function imageToAscii(img, settings = {}) {
     }
   }
 
-  // Normalise brightness to this image: 1st..99th percentile, guarded so that
+  // Normalise brightness to the subject: 1st..99th percentile, guarded so that
   // dark images aren't over-stretched and flat images don't amplify noise.
   const percentile = (p) => {
     const target = p * counted;
@@ -129,53 +349,94 @@ export function imageToAscii(img, settings = {}) {
   }
   const span = hi - lo || 1;
 
-  // Standard photo-editor contrast curve, pushes colours away from mid-grey.
+  // Character colour: photo-editor contrast curve, a lift toward white, and a
+  // brightness floor so dark areas still show against a black background.
   const c = s.contrast;
   const factor = (259 * (c + 255)) / (255 * (259 - c));
-  const lift = s.charLift;
-  const boost = (v) => {
-    const cv = Math.max(0, Math.min(255, factor * (v - 128) + 128));
-    return (cv + (255 - cv) * lift) | 0;
+  const colorOf = (k, extraLift = 0) => {
+    const lift = s.charLift + extraLift;
+    let rgb = [r[k], g[k], b[k]].map((v) => {
+      const cv = Math.max(0, Math.min(255, factor * (v - 128) + 128));
+      return cv + (255 - cv) * lift;
+    });
+    const l = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+    if (l < s.minCharLum) {
+      if (l < 1) rgb = [s.minCharLum, s.minCharLum, s.minCharLum];
+      else rgb = rgb.map((v) => Math.min(255, v * (s.minCharLum / l)));
+    }
+    return `rgb(${rgb[0] | 0},${rgb[1] | 0},${rgb[2] | 0})`;
   };
 
   const chars = new Array(n);
   const colors = new Array(n);
   for (let k = 0; k < n; k++) {
+    if (edgeDir[k] >= 0) {
+      // Outlines win: they're what separates the subject from what's around it.
+      chars[k] = EDGE_CHARS[edgeDir[k]];
+      colors[k] = colorOf(k, 0.25);
+      continue;
+    }
     const m = Math.max(0, Math.min(1, (lum[k] - lo) / span));
-    // Transparent or too dark: leave it to the backdrop.
-    if (a[k] < 0.1 || m < s.shadowCut) {
+    // Background, or too dark: leave it to the backdrop.
+    if (fg[k] < 0.5 || m < mode.shadowCut) {
       chars[k] = ' ';
       continue;
     }
-    chars[k] = RAMP[Math.min(RAMP.length - 1, Math.floor((1 - m) * RAMP.length))];
-    colors[k] = `rgb(${boost(r[k])},${boost(g[k])},${boost(b[k])})`;
+    const t = mode.floor + (1 - mode.floor) * m;
+    chars[k] = RAMP[Math.min(RAMP.length - 1, Math.floor((1 - t) * RAMP.length))];
+    colors[k] = colorOf(k);
   }
 
-  return { ...L, chars, colors, image: img, settings: s };
+  // Background mask at sample resolution, used to cut the backdrop to the subject.
+  let mask = null;
+  if (plain) {
+    mask = document.createElement('canvas');
+    mask.width = w;
+    mask.height = h;
+    const mctx = mask.getContext('2d');
+    const md = mctx.createImageData(w, h);
+    for (let p = 0; p < w * h; p++) md.data[p * 4 + 3] = bg[p] ? 0 : 255;
+    mctx.putImageData(md, 0, 0);
+  }
+
+  return { ...L, chars, colors, image: img, mask, plain, mode, settings: s };
 }
 
-// Draw the blurred image as a soft backdrop.
-function drawBackdrop(ctx, img, width, height, blur, dim) {
+// Draw the blurred image as a soft backdrop, cut to the subject when there's a mask.
+function drawBackdrop(ctx, art) {
+  const { width, height, image, mask, mode, settings: s } = art;
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, width, height);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  if ('filter' in ctx) {
-    ctx.filter = `blur(${blur}px) brightness(${dim})`;
-    ctx.drawImage(img, 0, 0, width, height);
-    ctx.filter = 'none';
+
+  const layer = document.createElement('canvas');
+  layer.width = Math.round(width);
+  layer.height = Math.round(height);
+  const lctx = layer.getContext('2d');
+  lctx.imageSmoothingEnabled = true;
+  lctx.imageSmoothingQuality = 'high';
+  if ('filter' in lctx) {
+    lctx.filter = `blur(${s.backdropBlur}px) brightness(${mode.backdropDim})`;
+    lctx.drawImage(image, 0, 0, width, height);
+    lctx.filter = 'none';
   } else {
     // Older browsers: shrink then enlarge, which blurs it.
     const small = document.createElement('canvas');
-    small.width = Math.max(1, Math.round(width / blur));
-    small.height = Math.max(1, Math.round(height / blur));
-    const sctx = small.getContext('2d');
-    sctx.imageSmoothingQuality = 'high';
-    sctx.drawImage(img, 0, 0, small.width, small.height);
-    ctx.drawImage(small, 0, 0, width, height);
-    ctx.fillStyle = `rgba(0,0,0,${1 - dim})`;
-    ctx.fillRect(0, 0, width, height);
+    small.width = Math.max(1, Math.round(width / s.backdropBlur));
+    small.height = Math.max(1, Math.round(height / s.backdropBlur));
+    small.getContext('2d').drawImage(image, 0, 0, small.width, small.height);
+    lctx.drawImage(small, 0, 0, width, height);
+    lctx.fillStyle = `rgba(0,0,0,${1 - mode.backdropDim})`;
+    lctx.fillRect(0, 0, width, height);
   }
+  if (mask) {
+    // Keep the backdrop only inside the subject, with a slightly soft edge.
+    lctx.globalCompositeOperation = 'destination-in';
+    if ('filter' in lctx) lctx.filter = 'blur(1.5px)';
+    lctx.drawImage(mask, 0, 0, width, height);
+    lctx.filter = 'none';
+    lctx.globalCompositeOperation = 'source-over';
+  }
+  ctx.drawImage(layer, 0, 0, width, height);
 }
 
 // Draw the backdrop and then every character in its own colour.
@@ -189,7 +450,7 @@ export function renderAscii(canvas, art) {
 
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  drawBackdrop(ctx, art.image, width, height, s.backdropBlur, s.backdropDim);
+  drawBackdrop(ctx, art);
 
   ctx.font = font(s.fontSize);
   ctx.textBaseline = 'top';

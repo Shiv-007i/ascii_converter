@@ -134,4 +134,51 @@ When I ran the same photo (a paper plane at sunset) through both, the difference
 5. **Contrast-boosted colours:** each character uses the same contrast curve. We went a step further: the backdrop is dimmed to 75 % brightness and each character's colour is mixed 15 % toward white. Without this, an averaged character colour is almost the same as the blur behind it and the letters disappear. With it, they glow against the backdrop.
 6. **Safer normalisation:** we added the guards for dark and flat images.
 
-Still open, as possible next steps: edge emphasis, a backdrop switch (blurred, black, or sharp), a detail slider, post effects (scan lines, bloom, vignette), and PNG export.
+---
+
+## 5. Going further: separating the subject from its background
+
+Brightness-only ASCII, including ASCII Magic's default, has a blind spot. **When the subject and background have about the same brightness, they merge.** Our test case was an anime character with white hair (`240,240,240`) on an off-white background (`249,250,251`). The difference is only about 16 levels, so both got the same dense `@` and the hair vanished into the background.
+
+There's one thing a human sees that brightness misses: **a darker outline around the hair** (`207,206,213`). We added three techniques that use it.
+
+### 5.1 Automatic background removal
+
+1. **Check the border.** Sort the border pixels into coarse colour bins. If at least 60 % of them are within a tolerance of the most common colour, the image has a **flat background**. The tolerance adapts to noise: tight (about 9) on a clean PNG, looser on a noisy JPEG.
+2. **Flood-fill inward** from the border through pixels within that tolerance. The fill can't cross the subject's outline, because the outline is too far from the background colour. So the white hair stays, even though it's nearly the same colour as the background.
+3. **Smooth gradient backgrounds** (like a studio wallpaper) are handled too. The border is split into runs where neighbouring pixels change only slightly, and the longest run is taken as the background. Other runs join it only if their colour is close, so a subject touching the edge of the picture isn't counted as background. The fill then grows in small colour steps and stays within the background's colour range.
+4. **Sanity checks:** if almost nothing, or almost everything, would be removed, it wasn't a real background. Near-black backgrounds are left alone, because they're already what we draw on. Transparent PNGs count as cut-outs automatically.
+
+When a background is found, it's drawn as **black**, and the blurred backdrop is masked to the subject, with a slightly soft edge.
+
+### 5.2 Outlines with direction-matched characters
+
+We run a **Sobel edge filter** on brightness at 4×4 samples per cell, with the removed background treated as black, so the silhouette itself becomes a strong edge. When enough samples in a cell are strong edges, the cell gets an outline character matched to the edge's direction:
+
+| Edge runs | Character |
+|---|---|
+| horizontally | `-` |
+| top-left to bottom-right | `\` |
+| vertically | `\|` |
+| bottom-left to top-right | `/` |
+
+This is the same idea as ascii.rest's "logo" mode. Outlines are what make cartoon and line-art images readable. Photos use a much stricter threshold (Sobel strength 1.1 vs 0.45, and 5 vs 3 samples per cell). Otherwise soft gradients like skin or sky turn into rows of dashes.
+
+### 5.3 Keeping dark parts of the subject visible
+
+Once the background is black, a dark subject (like a black outfit) would vanish. In cut-out mode:
+
+- **No shadow cut-off:** every part of the subject gets a character, and the darkest still get light ones like `;` and `:`.
+- **Brightness is normalised over the subject only**, not the removed background, so the subject uses the full ramp.
+- **Brightness floor:** any character darker than 80/255 is brightened while keeping its hue. Dark purple stays purple, just visible.
+
+### 5.4 Two modes, chosen automatically
+
+| | Photo mode | Cut-out mode |
+|---|---|---|
+| When | No plain background found | Flat or gradient background removed, or transparent PNG |
+| Backdrop | Blurred image, 75 % brightness | Blurred subject only, 55 % brightness, on black |
+| Shadow cut-off | 42 % | none |
+| Edges | Only hard edges | Every clear outline |
+
+Still open, as possible next steps: a backdrop switch (blurred, black, or sharp), a detail slider, post effects (scan lines, bloom, vignette), and PNG export.
