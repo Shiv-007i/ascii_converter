@@ -539,7 +539,6 @@ export function renderAscii(canvas, art) {
 
   canvas.width = Math.round(width * dpr);
   canvas.height = Math.round(height * dpr);
-  canvas.style.width = `${width}px`;
 
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -560,4 +559,11 @@ export function renderAscii(canvas, art) {
       ctx.fillText(ch, ox + x * cellW, oy + y * cellH);
     }
   }
+
+  const text = () => {
+    const lines = [];
+    for (let y = 0; y < rows; y++) lines.push(art.chars.slice(y * cols, (y + 1) * cols).join('').replace(/\s+$/, ''));
+    return lines.join('\n');
+  };
+  return { cols, rows, width, height, text };
 }

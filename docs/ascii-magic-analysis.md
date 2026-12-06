@@ -211,3 +211,37 @@ Two more changes:
 Cut-out mode keeps the plain linear mapping. Flat cartoon colours don't need local contrast, which would only add noise.
 
 Still open, as possible next steps: a backdrop switch (blurred, black, or sharp), a detail slider, post effects (scan lines, bloom, vignette), and PNG export.
+
+## 7. A second reference: grainrad.com and the Classic style
+
+[grainrad.com](https://grainrad.com/) is an image-effects studio with an ASCII effect, among many others. To study it, we ran two portrait references from Pinterest (one black and white, one neon colour) through it at its default settings. Then we read how its renderer works, from the WebGPU shaders it ships to the browser.
+
+### 7.1 What its output looks like
+
+- **No backdrop, no blur.** Only characters on a flat background colour (black by default).
+- **The character colour is the source colour**, after the image adjustments. Black areas get the empty character, so they stay black.
+- **Characters tile the cell.** Each glyph is stretched to fill its cell, so dense areas read as solid texture rather than spaced-out letters.
+- The result looks sharp and graphic, closer to a print than to a glow.
+
+### 7.2 How it works
+
+1. **Grid:** a cell is `scale × 8` px tall and 0.6 times as wide. The default scale is 2, so cells are 16 × 9.6 px.
+2. **Brightness:** the shader takes 2 to 4 samples per axis in each cell, converts them to luma (0.299 R + 0.587 G + 0.114 B), then applies gamma, brightness (`+b/200`), contrast (`(v − 0.5) × (c + 100)/100 + 0.5`), an optional mapping curve and invert.
+3. **Character:** `index = floor(brightness × charset length)`, with the charset ordered from empty to dense (default `" .:-=+*#%@"`). An optional mode also compares each cell's pattern against the glyph shapes, but it's off by default.
+4. **Colour:** the same adjustments are applied to the cell colour, followed by saturation, hue rotation and a colour mode (original, grayscale, black and white, sepia, or a single custom colour).
+5. **Draw:** the glyph is drawn as a mask over the background colour. A spacing setting shrinks every glyph and leaves a gap around it.
+
+### 7.3 What we built from it
+
+- **The Classic style** ([`src/classic.js`](../src/classic.js)) follows those same steps in Canvas 2D.
+  - Each cell's colour is averaged from 3 × 3 samples. That's computed once per picture, scale and output width.
+  - Every other slider only re-runs the cheap per-cell colour maths and redraws.
+  - Small pictures are drawn at least 1200 px wide, so even a 474 px Pinterest image gets about 125 columns at scale 2.
+- **Character sets:** standard, detailed (70 characters), blocks, minimal, binary, letters, numbers, dots, math and custom.
+- **Settings:** scale, spacing, output width, brightness, contrast, saturation, hue, gamma, sharpness, invert, colour mode, character colour and background.
+- **Glow** is the previous style (sections 1–6). It's kept as a second style, because its automatic background removal still suits cut-out subjects better.
+- **UI:** a three-column studio.
+  - Left column: input and style.
+  - Middle: the canvas, with fit, 1:1 and zoom controls.
+  - Right column: settings and export (PNG, TXT, copy text).
+  - Presets give a quick starting point. Settings are saved in the browser.
